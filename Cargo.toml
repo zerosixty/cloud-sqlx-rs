@@ -1,6 +1,6 @@
 [package]
 name = "cloud-sqlx"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.94"
 description = "A Cloud SQL connector for Rust with automatic IAM login, for sqlx and any other driver"
