@@ -1,13 +1,15 @@
 //! The connection name of a Cloud SQL instance.
 
-use std::{error::Error, fmt, str::FromStr};
+use std::{fmt, str::FromStr};
+
+use crate::Error;
 
 /// The connection name of a Cloud SQL instance: `project:region:instance`.
 ///
 /// The project of an old Google Workspace domain has a colon of its own, as in
 /// `example.com:project:region:instance`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct InstanceName {
+#[derive(Clone, Debug)]
+pub(crate) struct InstanceName {
     project: String,
     region: String,
     instance: String,
@@ -15,20 +17,17 @@ pub struct InstanceName {
 
 impl InstanceName {
     /// The project ID, with the domain if the project has one.
-    #[must_use]
-    pub fn project(&self) -> &str {
+    pub(crate) fn project(&self) -> &str {
         &self.project
     }
 
     /// The region, for example `europe-west1`.
-    #[must_use]
-    pub fn region(&self) -> &str {
+    pub(crate) fn region(&self) -> &str {
         &self.region
     }
 
     /// The name of the instance inside the project.
-    #[must_use]
-    pub fn instance(&self) -> &str {
+    pub(crate) fn instance(&self) -> &str {
         &self.instance
     }
 }
@@ -40,17 +39,22 @@ impl fmt::Display for InstanceName {
 }
 
 impl FromStr for InstanceName {
-    type Err = InstanceNameError;
+    type Err = Error;
 
     fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let wrong = || {
+            Error::new(format!(
+                "`{name}` is not a connection name of a Cloud SQL instance, which looks like `project:region:instance`"
+            ))
+        };
         let parts: Vec<&str> = name.split(':').collect();
         let (domain, project, region, instance) = match parts[..] {
             [project, region, instance] => (None, project, region, instance),
             [domain, project, region, instance] => (Some(domain), project, region, instance),
-            _ => return Err(InstanceNameError(name.to_owned())),
+            _ => return Err(wrong()),
         };
         if !parts.iter().copied().all(is_valid) {
-            return Err(InstanceNameError(name.to_owned()));
+            return Err(wrong());
         }
         Ok(Self {
             project: domain.map_or_else(
@@ -71,22 +75,6 @@ fn is_valid(part: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'))
 }
-
-/// The text is not a connection name of an instance.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstanceNameError(String);
-
-impl fmt::Display for InstanceNameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "`{}` is not a connection name of a Cloud SQL instance, which looks like `project:region:instance`",
-            self.0
-        )
-    }
-}
-
-impl Error for InstanceNameError {}
 
 #[cfg(test)]
 mod tests {
