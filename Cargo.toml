@@ -1,0 +1,18 @@
+[package]
+name = "cloud-sqlx"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.94"
+description = "A Cloud SQL connector for Rust with automatic IAM login, for sqlx and any other driver"
+license = "MIT"
+readme = "README.md"
+keywords = ["cloud-sql", "gcp", "postgres", "sqlx", "iam"]
+categories = ["database", "authentication"]
+include = ["/src", "/LICENSE", "/README.md"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
