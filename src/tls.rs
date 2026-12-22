@@ -1,6 +1,7 @@
 //! The TLS to the instance: the client certificate and the check of the server certificate.
 
 use std::{
+    fmt,
     net::IpAddr,
     sync::{Arc, LazyLock},
     time::{Duration, SystemTime},
@@ -54,18 +55,52 @@ impl Certificate {
     }
 }
 
+/// Where the instance listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Host {
+    Ip(IpAddr),
+    /// A name for the DNS of the system, in lower case and without a dot at the end.
+    Name(String),
+}
+
+impl Host {
+    pub(crate) fn from_ip(text: &str) -> Result<Self, Error> {
+        let ip = text.parse().map_err(|error| {
+            Error::caused(
+                format!("the instance has the wrong address `{text}`"),
+                &error,
+            )
+        })?;
+        Ok(Self::Ip(ip))
+    }
+}
+
+impl fmt::Display for Host {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ip(ip) => ip.fmt(f),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
 /// The instance as the Admin API describes it.
 pub(crate) struct Server {
-    pub(crate) address: IpAddr,
+    /// The connection goes to the first one that answers.
+    pub(crate) hosts: Vec<Host>,
+    /// The DNS name that the application connects to.
+    dns_name: Option<String>,
     verifier: Arc<Verifier>,
 }
 
 impl Server {
+    /// The names are in lower case and without a dot at the end.
     pub(crate) fn new(
-        address: IpAddr,
+        hosts: Vec<Host>,
         ca_pem: &str,
         ca_is_shared: bool,
-        dns_names: impl Iterator<Item = String>,
+        dns_names: Vec<String>,
+        dns_name: Option<String>,
         common_name: String,
     ) -> Result<Self, Error> {
         let mut roots = RootCertStore::empty();
@@ -80,14 +115,12 @@ impl Server {
             return Err(Error::new("the instance has an empty CA"));
         }
         Ok(Self {
-            address,
+            hosts,
+            dns_name,
             verifier: Arc::new(Verifier {
                 roots,
                 ca_is_shared,
-                dns_names: dns_names
-                    .map(|name| normalize(&name))
-                    .filter(|name| !name.is_empty())
-                    .collect(),
+                dns_names,
                 common_name,
                 provider: provider(),
             }),
@@ -95,12 +128,17 @@ impl Server {
     }
 
     /// The name for the SNI. An instance without a DNS name gets no SNI.
-    pub(crate) fn name(&self) -> ServerName<'static> {
-        self.verifier
-            .dns_names
-            .iter()
+    pub(crate) fn name(&self, host: &Host) -> ServerName<'static> {
+        let host_name = match host {
+            Host::Ip(_) => None,
+            Host::Name(name) => Some(name),
+        };
+        let names = self.dns_name.iter().chain(host_name);
+        names
+            .chain(&self.verifier.dns_names)
             .find_map(|name| ServerName::try_from(name.clone()).ok())
-            .unwrap_or_else(|| ServerName::from(self.address))
+            // rustls sends no SNI for an IP address, and the verifier doesn't look at it.
+            .unwrap_or_else(|| ServerName::from(IpAddr::from([0, 0, 0, 0])))
     }
 
     pub(crate) fn client_config(
@@ -210,7 +248,8 @@ impl ServerCertVerifier for Verifier {
     }
 }
 
-fn normalize(dns_name: &str) -> String {
+/// In lower case and without a dot at the end.
+pub(crate) fn normalize(dns_name: &str) -> String {
     dns_name
         .strip_suffix('.')
         .unwrap_or(dns_name)

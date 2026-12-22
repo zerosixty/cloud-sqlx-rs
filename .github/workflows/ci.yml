@@ -38,6 +38,8 @@ jobs:
             features: ""
           - name: without sqlx
             features: --no-default-features --lib
+          - name: all features
+            features: --all-features
     name: test (${{ matrix.name }})
     services:
       postgres:

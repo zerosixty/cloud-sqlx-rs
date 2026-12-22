@@ -5,9 +5,14 @@
 
 mod cloud;
 mod connect;
+#[cfg(feature = "dns")]
+mod dns;
 #[cfg(all(unix, feature = "postgres"))]
 mod live;
 #[cfg(all(unix, feature = "postgres"))]
 mod postgres;
 mod refresh;
+mod resolve;
+#[cfg(all(unix, feature = "postgres"))]
+mod socket;
 mod tls;

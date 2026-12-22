@@ -1,9 +1,6 @@
-//! The two calls to the Cloud SQL Admin API.
+//! The calls to the Cloud SQL Admin API.
 
-use std::{
-    net::IpAddr,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 use http::HeaderMap;
 use reqwest::{Client, Method, StatusCode};
@@ -13,7 +10,8 @@ use serde_json::{Value, json};
 use crate::{
     Error,
     instance::InstanceName,
-    tls::{self, Server},
+    resolve::DnsName,
+    tls::{self, Host, Server},
 };
 
 const TRIES: u32 = 5;
@@ -21,25 +19,32 @@ const TRIES: u32 = 5;
 /// must come earlier.
 const LAST_TRY: Duration = Duration::from_secs(15);
 
-/// Which IP address of the instance the library connects to.
+/// Which address of the instance the library connects to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum IpType {
-    /// The public address.
-    Public,
-    /// The private address, inside a VPC network.
-    Private,
+pub(crate) enum Route {
+    /// The public IP address, then the private one, then Private Service Connect.
+    Auto,
+    PrivateIp,
+    Psc,
 }
 
-pub(crate) struct Admin {
+/// The address of the API and how to call it.
+#[derive(Clone)]
+pub(crate) struct Api {
     pub(crate) http: Client,
-    /// The address of the API, without a slash at the end.
+    /// Without a slash at the end.
     pub(crate) url: String,
-    pub(crate) name: InstanceName,
-    /// `None` takes the public address, or the private one when there is no public one.
-    pub(crate) ip_type: Option<IpType>,
     /// The wait after the first failed try. Every next wait is twice as long.
     pub(crate) backoff: Duration,
+}
+
+/// The calls about one instance.
+pub(crate) struct Admin {
+    pub(crate) api: Api,
+    pub(crate) name: InstanceName,
+    pub(crate) route: Route,
+    /// The DNS name that the application connects to, if it doesn't use the connection name.
+    pub(crate) dns_name: Option<DnsName>,
 }
 
 #[derive(Deserialize)]
@@ -56,7 +61,11 @@ struct ConnectSettings {
     #[serde(default)]
     dns_name: String,
     #[serde(default)]
-    dns_names: Vec<DnsName>,
+    dns_names: Vec<NameMapping>,
+    #[serde(default)]
+    custom_subject_alternative_names: Vec<String>,
+    #[serde(default)]
+    psc_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -73,9 +82,20 @@ struct SslCert {
 }
 
 #[derive(Deserialize)]
-struct DnsName {
+#[serde(rename_all = "camelCase")]
+struct NameMapping {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    connection_type: String,
+    #[serde(default)]
+    dns_scope: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Resolved {
+    connection_name: String,
 }
 
 #[derive(Deserialize)]
@@ -84,74 +104,162 @@ struct EphemeralCert {
     ephemeral_cert: SslCert,
 }
 
+impl ConnectSettings {
+    /// The hosts to try, in this order.
+    fn hosts(&self, route: Route) -> Result<Vec<Host>, Error> {
+        let ip = |kind| {
+            let found = self
+                .ip_addresses
+                .iter()
+                .find(|address| address.kind == kind);
+            found.map(|address| Host::from_ip(&address.ip_address).map(|host| vec![host]))
+        };
+        let psc = || Some(self.psc_names()).filter(|names| !names.is_empty());
+        let (found, missing) = match route {
+            Route::Auto => (
+                ip("PRIMARY")
+                    .or_else(|| ip("PRIVATE"))
+                    .or_else(|| psc().map(Ok)),
+                "address",
+            ),
+            Route::PrivateIp => (ip("PRIVATE"), "private IP address"),
+            Route::Psc => (psc().map(Ok), "name for Private Service Connect"),
+        };
+        found.unwrap_or_else(|| Err(Error::new(format!("the instance has no {missing}"))))
+    }
+
+    /// The names for Private Service Connect, with the own names of Cloud SQL first.
+    fn psc_names(&self) -> Vec<Host> {
+        // An instance without Private Service Connect can have `dnsName` too.
+        if !self.psc_enabled {
+            return Vec::new();
+        }
+        let mut names: Vec<_> = self
+            .dns_names
+            .iter()
+            .filter(|name| {
+                name.connection_type == "PRIVATE_SERVICE_CONNECT" && name.dns_scope == "INSTANCE"
+            })
+            .map(|name| tls::normalize(&name.name))
+            .filter(|name| !name.is_empty())
+            .collect();
+        if names.is_empty() && !self.dns_name.is_empty() {
+            names.push(tls::normalize(&self.dns_name));
+        }
+        names.sort_by_key(|name| (!name.ends_with(".sql-psc.goog"), name.clone()));
+        names.into_iter().map(Host::Name).collect()
+    }
+
+    /// Every DNS name of the instance.
+    fn names(&self) -> Vec<String> {
+        let names = self.dns_names.iter().map(|name| &name.name);
+        names
+            .chain([&self.dns_name])
+            .map(|name| tls::normalize(name))
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    fn has_custom_name(&self, wanted: &str) -> bool {
+        let mut names = self.custom_subject_alternative_names.iter();
+        names.any(|name| tls::normalize(name) == wanted)
+    }
+}
+
 impl Admin {
     /// The address of the instance and what its server certificate must show.
     pub(crate) async fn server(&self, headers: &HeaderMap) -> Result<Server, Error> {
+        let name = &self.name;
         let settings: ConnectSettings = self
-            .call(Method::GET, "/connectSettings", headers, None)
+            .api
+            .call(Method::GET, &self.path("/connectSettings"), headers, None)
             .await?;
-        if settings.region != self.name.region() {
+        if settings.region != name.region() {
             return Err(Error::new(format!(
-                "the instance `{}` is in the region `{}`",
-                self.name, settings.region
+                "the instance `{name}` is in the region `{}`",
+                settings.region
             )));
         }
         if settings.backend_type != "SECOND_GEN" {
             return Err(Error::new(format!(
-                "the instance `{}` has the unsupported type `{}`",
-                self.name, settings.backend_type
+                "the instance `{name}` has the unsupported type `{}`",
+                settings.backend_type
             )));
+        }
+        let hosts = settings
+            .hosts(self.route)
+            .map_err(|error| Error::new(format!("can't connect to `{name}`: {error}")))?;
+        // Every mode except the old one shares a CA between instances.
+        let ca_is_shared = !matches!(
+            settings.server_ca_mode.as_str(),
+            "" | "CA_MODE_UNSPECIFIED" | "GOOGLE_MANAGED_INTERNAL_CA"
+        );
+        let mut names = settings.names();
+        if let Some(dns_name) = &self.dns_name {
+            let wanted = dns_name.as_str();
+            let is_known =
+                names.iter().any(|name| name == wanted) || settings.has_custom_name(wanted);
+            if !is_known && ca_is_shared {
+                return Err(Error::new(format!(
+                    "the instance `{name}` doesn't have the DNS name `{wanted}`. Add it to the custom subject alternative names of the instance"
+                )));
+            }
+            // The certificate must show the name that the application asked for, and no other one.
+            names = is_known.then(|| wanted.to_owned()).into_iter().collect();
         }
         let ca = settings
             .server_ca_cert
-            .ok_or_else(|| Error::new(format!("the instance `{}` has no CA", self.name)))?;
-        let names = settings.dns_names.into_iter().map(|name| name.name);
+            .ok_or_else(|| Error::new(format!("the instance `{name}` has no CA")))?;
         Server::new(
-            self.address(&settings.ip_addresses)?,
+            hosts,
             &ca.cert,
-            // Every mode except the old one shares a CA between instances.
-            !matches!(
-                settings.server_ca_mode.as_str(),
-                "" | "CA_MODE_UNSPECIFIED" | "GOOGLE_MANAGED_INTERNAL_CA"
-            ),
-            names.chain([settings.dns_name]),
-            format!("{}:{}", self.name.project(), self.name.instance()),
+            ca_is_shared,
+            names,
+            self.dns_name.as_ref().map(|name| name.as_str().to_owned()),
+            format!("{}:{}", name.project(), name.instance()),
         )
     }
 
-    fn address(&self, addresses: &[IpMapping]) -> Result<IpAddr, Error> {
-        let find = |kind| addresses.iter().find(|address| address.kind == kind);
-        let (found, kind) = match self.ip_type {
-            None => (find("PRIMARY").or_else(|| find("PRIVATE")), "supported"),
-            Some(IpType::Public) => (find("PRIMARY"), "public"),
-            Some(IpType::Private) => (find("PRIVATE"), "private"),
-        };
-        let found = found.ok_or_else(|| {
-            Error::new(format!(
-                "the instance `{}` has no {kind} IP address",
-                self.name
-            ))
-        })?;
-        found.ip_address.parse().map_err(|error| {
-            Error::caused(
-                format!("the instance has the wrong address `{}`", found.ip_address),
-                &error,
-            )
-        })
-    }
-
-    /// A client certificate for the key, with the login token inside.
+    /// A client certificate for the key. With a login token inside it, the database asks for no
+    /// password.
     pub(crate) async fn certificate(
         &self,
         headers: &HeaderMap,
         public_pem: &str,
-        login_token: &str,
+        login_token: Option<&str>,
     ) -> Result<tls::Certificate, Error> {
-        let body = json!({"public_key": public_pem, "access_token": login_token});
+        let mut body = json!({"public_key": public_pem});
+        if let Some(token) = login_token {
+            body["access_token"] = token.into();
+        }
+        let path = self.path(":generateEphemeralCert");
         let response: EphemeralCert = self
-            .call(Method::POST, ":generateEphemeralCert", headers, Some(&body))
+            .api
+            .call(Method::POST, &path, headers, Some(&body))
             .await?;
         tls::Certificate::from_pem(&response.ephemeral_cert.cert)
+    }
+
+    fn path(&self, call: &str) -> String {
+        let (project, instance) = (self.name.project(), self.name.instance());
+        format!("projects/{project}/instances/{instance}{call}")
+    }
+}
+
+impl Api {
+    /// The instance behind a DNS name that Cloud SQL made.
+    pub(crate) async fn resolve(
+        &self,
+        headers: &HeaderMap,
+        region: &str,
+        name: &DnsName,
+    ) -> Result<InstanceName, Error> {
+        let path = format!(
+            "locations/{region}/dns/{}.:resolveConnectSettings",
+            name.as_str()
+        );
+        let resolved: Resolved = self.call(Method::GET, &path, headers, None).await?;
+        resolved.connection_name.parse()
     }
 
     /// Calls the API. Tries again after an error of the server or of the network.
@@ -162,12 +270,7 @@ impl Admin {
         headers: &HeaderMap,
         body: Option<&Value>,
     ) -> Result<T, Error> {
-        let url = format!(
-            "{}/sql/v1beta4/projects/{}/instances/{}{path}",
-            self.url,
-            self.name.project(),
-            self.name.instance()
-        );
+        let url = format!("{}/sql/v1beta4/{path}", self.url);
         let start = Instant::now();
         let mut wait = self.backoff;
         let mut tries = 1;

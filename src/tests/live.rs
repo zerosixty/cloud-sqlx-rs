@@ -4,7 +4,7 @@
 //! - `LIVE_USER`: the IAM user, as the database writes it.
 //! - `LIVE_DATABASE`: the database, `postgres` when it is empty.
 //!
-//! `cargo test --release live -- --ignored --nocapture`
+//! `cargo test live -- --ignored --nocapture`
 
 use std::{
     env,
@@ -21,7 +21,11 @@ use sqlx::{
     postgres::{PgConnectOptions, PgPool},
 };
 
-use crate::{Dialer, dialer::Environment, postgres::connect_through};
+use crate::{
+    Dialer,
+    dialer::Environment,
+    postgres::{Upstream, listen},
+};
 
 fn url() -> Url {
     let mut url = Url::parse("postgres://localhost/postgres").unwrap();
@@ -47,6 +51,19 @@ async fn live_login() {
     assert_eq!(user, env::var("LIVE_USER").unwrap());
 }
 
+/// The database itself refuses a wrong password, so its question and the answer came through.
+#[tokio::test]
+#[ignore = "needs a real instance"]
+async fn live_wrong_password() {
+    let instance = env::var("LIVE_INSTANCE").unwrap();
+    let url = format!("postgres://postgres:wrong@localhost/postgres?cloudsql={instance}");
+    let options = crate::connect_options(&url).await.unwrap();
+    let error = options.connect().await.unwrap_err();
+    println!("{error}");
+    let error = error.as_database_error().unwrap();
+    assert_eq!(error.code().as_deref(), Some("28P01"));
+}
+
 /// Prints the time of a new connection with one query. The clock of the library runs ahead, and the
 /// certificate itself stays valid.
 #[tokio::test]
@@ -65,7 +82,8 @@ async fn live_latency() {
     let dialer = Dialer::builder(env::var("LIVE_INSTANCE").unwrap())
         .build_in(environment)
         .unwrap();
-    let options = connect_through(dialer.clone(), options).await.unwrap();
+    let socket = listen(Upstream::Dialer(dialer.clone())).await.unwrap();
+    let options = options.password("").socket(socket);
     for (name, minutes) in [
         ("cold start", 0),
         ("fresh", 0),

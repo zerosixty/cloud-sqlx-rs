@@ -1,6 +1,6 @@
 [package]
 name = "cloud-sqlx"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.94"
 description = "A Cloud SQL connector for Rust with automatic IAM login, for sqlx and any other driver"
@@ -15,11 +15,14 @@ include = ["/src", "/LICENSE", "/README.md"]
 default = ["postgres"]
 # connect_options, which opens an sqlx pool for Postgres.
 postgres = ["dep:sqlx", "dep:tempfile"]
+# Your own DNS names for an instance. The names that Cloud SQL makes work without it.
+dns = ["dep:hickory-resolver"]
 
 [dependencies]
 aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.23"
 google-cloud-auth = { version = "1.19", default-features = false, features = ["default-rustls-provider"] }
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"], optional = true }
 http = "1.1"
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
 rustls = { version = "0.23.38", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -35,6 +38,9 @@ x509-parser = "0.18"
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 tokio = { version = "1.52", features = ["rt-multi-thread", "test-util"] }
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints.rust]
 unsafe_code = "forbid"
