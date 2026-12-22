@@ -28,6 +28,29 @@ A URL without `cloudsql` means the same as in sqlx. So the same code connects to
 
 Call `connect_options` once for each pool. The connector behind it runs until the tokio runtime ends.
 
+## Compare with other crates
+
+Google has [connectors][languages] for Go, Java, Python and Node.js, and none for Rust. `cloud-sqlx` follows the [Go connector]. These crates on crates.io connect to Cloud SQL too:
+
+| With PostgreSQL | cloud-sqlx 0.2 | [sqlx-cloud-sql-proxy] 0.2.1 | [cloud-sql-connector] 0.8.0 | [cloudsqlconn] 0.2.1 |
+|---|---|---|---|---|
+| Pool of sqlx | ✅ | ✅ | ❌ you connect sqlx to its local proxy | ❌ its own pool for tokio-postgres |
+| Stream for any other driver | ✅ | ✅ | ✅ | ❌ |
+| Login by IAM | ✅ | ✅ | ❌ gives you the token, and you pass it to the driver | ✅ |
+| Public IP address | ✅ | ✅ | ✅ | ✅ |
+| Private IP address | ✅ | ✅ | ❌ | ✅ |
+| Private Service Connect | ✅ | ❌ | ❌ | ❌ |
+| Socket of Cloud Run | ✅ | ❌ | ❌ | ❌ |
+| DNS names, with a move to the new instance | ✅ | ❌ | ❌ | ❌ |
+| Checks that the server certificate belongs to the instance | ✅ | ❌ only the CA | ❌ only the CA | ✅ |
+| Renews the login on connect too, not only by a timer | ✅ | ❌ the token only by a timer | ✅ | ❌ the certificate only by a timer |
+| Renews the address and tries again after a failed connection | ✅ | ✅ | ✅ | ❌ |
+
+- **The check of the certificate** matters when instances share a CA. With only the CA, the certificate of another instance passes too.
+- **The renewal on connect** matters where a timer stops, for example on Cloud Run between requests. After such a pause, the first connection needs a new token or certificate.
+
+The table comes from the source code of these versions, read on 2026-12-22. If something in it is wrong, please [open an issue]. Two more projects are only on GitHub: [cloud-sql-rust-connector] and [sqlx-cloudsql].
+
 ## Choose the way to the instance
 
 Start with only `cloudsql` in the URL. Add one of the other parameters when your network needs it.
@@ -114,6 +137,13 @@ The text of an error from Google Cloud reaches your code in `sqlx::Error`.
 
 Every way runs in the tests against a fake Google Cloud, with IAM and with a password. On a real instance, these were tested: the public IP address with the login by IAM, and the refusal of a wrong password. The private IP address, Private Service Connect, the socket of Cloud Run and DNS names were not tested on a real instance yet.
 
+## Roadmap
+
+The crate works only with PostgreSQL today. These parts come later:
+
+- MySQL ([#3])
+- SQL Data, a way through the Google API that needs no network path to the instance ([#4])
+
 ## Upgrade from 0.1
 
 A URL with only `cloudsql` works as before. These parts changed:
@@ -135,6 +165,16 @@ A URL with only `cloudsql` works as before. These parts changed:
 MIT
 
 [sqlx]: https://docs.rs/sqlx
+[languages]: https://docs.cloud.google.com/sql/docs/postgres/language-connectors
+[Go connector]: https://github.com/GoogleCloudPlatform/cloud-sql-go-connector
+[sqlx-cloud-sql-proxy]: https://crates.io/crates/sqlx-cloud-sql-proxy
+[cloud-sql-connector]: https://crates.io/crates/cloud-sql-connector
+[cloudsqlconn]: https://crates.io/crates/cloudsqlconn
+[cloud-sql-rust-connector]: https://github.com/aBITnav/cloud-sql-rust-connector
+[sqlx-cloudsql]: https://github.com/valkum/sqlx-cloudsql
+[open an issue]: https://github.com/zerosixty/cloud-sqlx-rs/issues
+[#3]: https://github.com/zerosixty/cloud-sqlx-rs/issues/3
+[#4]: https://github.com/zerosixty/cloud-sqlx-rs/issues/4
 [aws-lc-rs]: https://docs.rs/aws-lc-rs
 [Cloud SQL Admin API]: https://console.cloud.google.com/apis/library/sqladmin.googleapis.com
 [flag]: https://docs.cloud.google.com/sql/docs/postgres/create-edit-iam-instances
