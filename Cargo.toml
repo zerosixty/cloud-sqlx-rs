@@ -18,7 +18,7 @@ postgres = ["dep:sqlx", "dep:tempfile"]
 
 [dependencies]
 aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys"] }
-base64 = "0.22"
+base64 = "0.23"
 google-cloud-auth = { version = "1.19", default-features = false, features = ["default-rustls-provider"] }
 http = "1.1"
 reqwest = { version = "0.13.4", default-features = false, features = ["form", "json", "rustls"] }
