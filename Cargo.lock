@@ -235,7 +235,7 @@ name = "cloud-sqlx"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "google-cloud-auth",
  "http",
  "rcgen",
@@ -1542,7 +1542,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
