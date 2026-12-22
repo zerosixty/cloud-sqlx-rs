@@ -1,4 +1,5 @@
-//! The fake cloud: the metadata server, tokeninfo, the Admin API and the server of the instance.
+//! The fake cloud: the metadata server, tokeninfo, the Admin API, DNS, the server of the instance and
+//! the socket of Cloud Run.
 //!
 //! The clock stands still until a test moves it, and an answer waits until the test lets it go. So no
 //! test sleeps or depends on the speed of the machine.
@@ -26,7 +27,7 @@ use rustls::{
 };
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::watch,
 };
@@ -37,7 +38,9 @@ use crate::{Dialer, DialerBuilder, dialer::Environment, refresh::Clock, tls::pro
 
 pub(super) const INSTANCE: &str = "project:region:instance";
 pub(super) const HOUR: Duration = Duration::from_hours(1);
-pub(super) const DNS_NAME: &str = "abc.region.sql.goog";
+pub(super) const DNS_NAME: &str = "abc.project.region.sql.goog";
+/// The password of every user of the database.
+pub(super) const PASSWORD: &str = "secret";
 
 /// The first time of the clock: the year 2030.
 const START: u64 = 1_893_456_000;
@@ -62,12 +65,33 @@ pub(super) struct Settings {
     /// The CA that signs the server certificate, and the one that the Admin API shows.
     pub(super) server_ca: Arc<Ca>,
     pub(super) shown_ca: Arc<Ca>,
+    /// The addresses of the names for Private Service Connect.
+    pub(super) hosts: HashMap<String, SocketAddr>,
+    /// The connection name that the Admin API gives for a DNS name.
+    pub(super) resolved: String,
+    /// The TXT and CNAME records.
+    #[cfg(feature = "dns")]
+    pub(super) dns: HashMap<String, Record>,
+    #[cfg(feature = "dns")]
+    pub(super) dns_works: bool,
     /// The database behind the instance. Without it, the instance sends back what it gets.
     pub(super) database: Option<SocketAddr>,
     /// The ends of the login tokens.
     tokens: Vec<SystemTime>,
     /// The login token of the last connection that the instance accepted.
     last_login: Option<usize>,
+    /// The instance of the last connection.
+    last_instance: String,
+    /// The name in the SNI of the last connection.
+    last_server_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+#[cfg(feature = "dns")]
+pub(super) enum Record {
+    Text(&'static str),
+    Texts(&'static [&'static str]),
+    Alias(&'static str),
 }
 
 #[derive(Clone)]
@@ -84,6 +108,11 @@ struct Inner {
     clock: Arc<AtomicU64>,
     http: SocketAddr,
     server: SocketAddr,
+    #[cfg(feature = "dns")]
+    dns: SocketAddr,
+    /// Where Cloud Run opens the sockets.
+    #[cfg(all(unix, feature = "postgres"))]
+    sockets: tempfile::TempDir,
 }
 
 impl std::fmt::Debug for Inner {
@@ -127,10 +156,20 @@ impl Cloud {
             server_names: ("other".to_owned(), vec![DNS_NAME.to_owned()]),
             shown_ca: Arc::clone(&server_ca),
             server_ca,
+            hosts: HashMap::new(),
+            resolved: INSTANCE.to_owned(),
+            #[cfg(feature = "dns")]
+            dns: HashMap::new(),
+            #[cfg(feature = "dns")]
+            dns_works: true,
             database: None,
             tokens: Vec::new(),
             last_login: None,
+            last_instance: String::new(),
+            last_server_name: None,
         };
+        #[cfg(feature = "dns")]
+        let dns = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let cloud = Self(Arc::new(Inner {
             settings: Mutex::new(settings),
             calls: watch::Sender::default(),
@@ -139,7 +178,13 @@ impl Cloud {
             clock: Arc::new(AtomicU64::new(START)),
             http: http.local_addr().unwrap(),
             server: server.local_addr().unwrap(),
+            #[cfg(feature = "dns")]
+            dns: dns.local_addr().unwrap(),
+            #[cfg(all(unix, feature = "postgres"))]
+            sockets: tempfile::tempdir().unwrap(),
         }));
+        #[cfg(feature = "dns")]
+        tokio::spawn(cloud.clone().serve_dns(Arc::new(dns)));
         let this = cloud.clone();
         tokio::spawn(async move {
             while let Ok((stream, _)) = http.accept().await {
@@ -170,6 +215,11 @@ impl Cloud {
             tokeninfo: format!("{http}/tokeninfo"),
             metadata: Some(http),
             port: self.0.server.port(),
+            hosts: self.settings().hosts.clone(),
+            #[cfg(all(unix, feature = "postgres"))]
+            sockets: self.0.sockets.path().to_owned(),
+            #[cfg(feature = "dns")]
+            dns: Some(self.0.dns),
             clock,
             // The timer starts the first refresh and then does nothing. A test calls `tick`.
             tick: HOUR,
@@ -198,7 +248,12 @@ impl Cloud {
         self.0.clock.fetch_sub(time.as_secs(), Ordering::SeqCst);
     }
 
-    /// How often the library called `login`, `tokeninfo`, `settings` or `certificate`.
+    pub(super) fn server(&self) -> SocketAddr {
+        self.0.server
+    }
+
+    /// How often the library called `admin`, `login`, `tokeninfo`, `settings`, `certificate`,
+    /// `resolve` or `dns`.
     pub(super) fn calls(&self, call: &str) -> usize {
         self.0.calls.borrow().get(call).copied().unwrap_or(0)
     }
@@ -228,6 +283,22 @@ impl Cloud {
         self.settings().last_login
     }
 
+    pub(super) fn last_instance(&self) -> String {
+        self.settings().last_instance.clone()
+    }
+
+    pub(super) fn last_server_name(&self) -> Option<String> {
+        self.settings().last_server_name.clone()
+    }
+
+    async fn count(&self, call: &'static str) {
+        self.0
+            .calls
+            .send_modify(|calls| *calls.entry(call).or_default() += 1);
+        let mut holds = self.0.held.subscribe();
+        let _ = holds.wait_for(|held| !held.contains(call)).await;
+    }
+
     async fn serve_http(&self, mut stream: TcpStream) -> Option<()> {
         let mut request = Vec::new();
         let head = loop {
@@ -252,13 +323,9 @@ impl Cloud {
         let path = text.split(' ').nth(1)?.to_owned();
         let (status, body) = match call_of(&path) {
             None => (404, json!({})),
-            Some(call) => {
-                self.0
-                    .calls
-                    .send_modify(|calls| *calls.entry(call).or_default() += 1);
-                let mut holds = self.0.held.subscribe();
-                holds.wait_for(|held| !held.contains(call)).await.ok()?;
-                self.answer(call, &request[head..])
+            Some((call, instance)) => {
+                self.count(call).await;
+                self.answer(call, instance, &request[head..])
             }
         };
         let body = body.to_string();
@@ -269,7 +336,7 @@ impl Cloud {
         stream.write_all(answer.as_bytes()).await.ok()
     }
 
-    fn answer(&self, call: &str, body: &[u8]) -> (u16, Value) {
+    fn answer(&self, call: &str, instance: &str, body: &[u8]) -> (u16, Value) {
         let now = self.now();
         let mut settings = self.settings();
         if call == "admin" || call == "login" {
@@ -296,6 +363,9 @@ impl Cloud {
             settings.admin_failures.0 -= 1;
             return (status, json!({"error": {"message": "the fake API fails"}}));
         }
+        if call == "resolve" {
+            return (200, json!({"connectionName": settings.resolved}));
+        }
         if call == "settings" {
             let mut answer = settings.instance.clone();
             answer["serverCaCert"] = json!({"cert": settings.shown_ca.pem()});
@@ -304,17 +374,30 @@ impl Cloud {
         let request: Value = serde_json::from_slice(body).unwrap();
         let certificate = self.client_certificate(
             request["public_key"].as_str().unwrap(),
-            request["access_token"].as_str().unwrap(),
+            request["access_token"].as_str(),
+            instance,
             now,
         );
         (200, json!({"ephemeralCert": {"cert": certificate}}))
     }
 
-    /// The certificate has the login token as its common name, so the instance can check it.
-    fn client_certificate(&self, public_key: &str, token: &str, now: SystemTime) -> String {
+    /// The certificate has the login token as its common name, so the instance can check it. Its
+    /// organization is the instance.
+    fn client_certificate(
+        &self,
+        public_key: &str,
+        token: Option<&str>,
+        instance: &str,
+        now: SystemTime,
+    ) -> String {
         let key = SubjectPublicKeyInfo::from_pem(public_key).unwrap();
         let mut params = CertificateParams::default();
-        params.distinguished_name.push(DnType::CommonName, token);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, token.unwrap_or("no token"));
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, instance);
         params.not_before = (now - HOUR).into();
         params.not_after = (now + HOUR).into();
         params.signed_by(&key, &self.0.client_ca).unwrap().pem()
@@ -323,34 +406,158 @@ impl Cloud {
     async fn serve_instance(&self, stream: TcpStream) -> Option<()> {
         let acceptor = TlsAcceptor::from(Arc::new(self.server_config()));
         let mut stream = acceptor.accept(stream).await.ok()?;
-        let login = {
+        let (login, instance) = {
             let certificate = &stream.get_ref().1.peer_certificates()?[0];
             let (_, certificate) = X509Certificate::from_der(certificate).ok()?;
-            let name = certificate.subject().iter_common_name().next()?.as_str();
-            let token = name.ok()?.strip_prefix("login-")?;
-            token.parse::<usize>().ok()?
+            let subject = certificate.subject();
+            let name = subject.iter_common_name().next()?.as_str().ok()?;
+            let instance = subject.iter_organization().next()?.as_str().ok()?;
+            (token_number(name), instance.to_owned())
         };
-        let database = {
-            let now = self.now();
+        {
             let mut settings = self.settings();
             if settings.refusals > 0 {
                 settings.refusals -= 1;
                 return None;
             }
-            if settings.tokens[login] <= now {
-                return None;
-            }
-            settings.last_login = Some(login);
-            settings.database
+            settings.last_instance = instance;
+            settings.last_server_name = stream.get_ref().1.server_name().map(str::to_owned);
+        }
+        let startup = match login {
+            Some(login) => self.accept_login(login).then(Vec::new)?,
+            None => self.ask_password(&mut stream).await?,
         };
+        let database = self.settings().database;
         if let Some(database) = database {
             let mut database = TcpStream::connect(database).await.unwrap();
+            database.write_all(&startup).await.ok()?;
             copy_bidirectional(&mut stream, &mut database).await.ok()?;
         } else {
             let (mut read, mut write) = tokio::io::split(stream);
             tokio::io::copy(&mut read, &mut write).await.ok()?;
         }
         Some(())
+    }
+
+    /// Whether the token is still good.
+    fn accept_login(&self, login: usize) -> bool {
+        let now = self.now();
+        let mut settings = self.settings();
+        let is_good = settings.tokens[login] > now;
+        if is_good {
+            settings.last_login = Some(login);
+        }
+        is_good
+    }
+
+    /// Asks for the password like Postgres, and takes [`PASSWORD`] or a login token. Returns the
+    /// startup message.
+    async fn ask_password<S>(&self, stream: &mut S) -> Option<Vec<u8>>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let mut startup = stream.read_u32().await.ok()?.to_be_bytes().to_vec();
+        let length = usize::try_from(u32::from_be_bytes(startup[..].try_into().unwrap())).unwrap();
+        startup.resize(length, 0);
+        stream.read_exact(&mut startup[4..]).await.ok()?;
+        stream.write_all(b"R\0\0\0\x08\0\0\0\x03").await.ok()?;
+        assert_eq!(stream.read_u8().await.ok()?, b'p');
+        let length = usize::try_from(stream.read_u32().await.ok()?).unwrap();
+        let mut password = vec![0; length - 4];
+        stream.read_exact(&mut password).await.ok()?;
+        let password = std::str::from_utf8(password.strip_suffix(b"\0")?).ok()?;
+        let is_good = match token_number(password) {
+            Some(login) => self.accept_login(login),
+            None => password == PASSWORD,
+        };
+        if !is_good {
+            let fields = b"SFATAL\0VFATAL\0C28P01\0Mthe fake database refuses the password\0\0";
+            let length = u32::try_from(fields.len() + 4).unwrap();
+            stream.write_u8(b'E').await.ok()?;
+            stream.write_u32(length).await.ok()?;
+            stream.write_all(fields).await.ok()?;
+            stream.shutdown().await.ok()?;
+            return None;
+        }
+        Some(startup)
+    }
+
+    /// Opens the socket of the instance like Cloud Run.
+    #[cfg(all(unix, feature = "postgres"))]
+    pub(super) fn open_socket(&self) {
+        let directory = self.0.sockets.path().join(INSTANCE);
+        std::fs::create_dir(&directory).unwrap();
+        let listener = tokio::net::UnixListener::bind(directory.join(".s.PGSQL.5432")).unwrap();
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let this = this.clone();
+                tokio::spawn(async move { this.serve_socket(stream).await });
+            }
+        });
+    }
+
+    #[cfg(all(unix, feature = "postgres"))]
+    async fn serve_socket(&self, mut stream: tokio::net::UnixStream) -> Option<()> {
+        {
+            let mut settings = self.settings();
+            if settings.refusals > 0 {
+                settings.refusals -= 1;
+                return None;
+            }
+        }
+        let startup = self.ask_password(&mut stream).await?;
+        let database = self.settings().database.unwrap();
+        let mut database = TcpStream::connect(database).await.unwrap();
+        database.write_all(&startup).await.ok()?;
+        copy_bidirectional(&mut stream, &mut database).await.ok()?;
+        Some(())
+    }
+
+    #[cfg(feature = "dns")]
+    async fn serve_dns(self, socket: Arc<tokio::net::UdpSocket>) {
+        let mut buffer = [0; 512];
+        while let Ok((length, client)) = socket.recv_from(&mut buffer).await {
+            let query = buffer[..length].to_vec();
+            let (this, socket) = (self.clone(), Arc::clone(&socket));
+            tokio::spawn(async move {
+                this.count("dns").await;
+                let answer = this.dns_answer(&query);
+                socket.send_to(&answer, client).await.unwrap();
+            });
+        }
+    }
+
+    #[cfg(feature = "dns")]
+    fn dns_answer(&self, query: &[u8]) -> Vec<u8> {
+        use hickory_resolver::proto::{
+            op::{Message, ResponseCode},
+            rr::{Name, RData, Record as DnsRecord, RecordType, rdata},
+        };
+
+        let settings = self.settings();
+        let mut message = Message::from_vec(query).unwrap().into_response();
+        let question = message.queries[0].clone();
+        let name = question.name().to_ascii().to_lowercase();
+        let record = settings.dns.get(name.trim_end_matches('.'));
+        let text = |text: &&str| RData::TXT((*text).to_owned().try_into().unwrap());
+        let data = match (question.query_type(), record) {
+            (RecordType::TXT, Some(Record::Text(one))) => vec![text(one)],
+            (RecordType::TXT, Some(Record::Texts(texts))) => texts.iter().map(text).collect(),
+            (RecordType::CNAME, Some(Record::Alias(alias))) => {
+                let alias = Name::from_ascii(format!("{alias}.")).unwrap();
+                vec![RData::CNAME(rdata::CNAME(alias))]
+            }
+            _ => Vec::new(),
+        };
+        if settings.dns_works {
+            // An hour: the library must not keep the answer that long.
+            let record = |data| DnsRecord::from_rdata(question.name().clone(), 3600, data);
+            message.add_answers(data.into_iter().map(record));
+        } else {
+            message.metadata.response_code = ResponseCode::ServFail;
+        }
+        message.to_vec().unwrap()
     }
 
     fn server_config(&self) -> ServerConfig {
@@ -395,15 +602,31 @@ pub(super) async fn echo(dialer: &Dialer) -> Result<(), crate::Error> {
     Ok(())
 }
 
-/// The name of the call with this path.
-fn call_of(path: &str) -> Option<&'static str> {
-    match path.strip_prefix("/sql/v1beta4/projects/project/instances/instance") {
-        Some("/connectSettings") => Some("settings"),
-        Some(":generateEphemeralCert") => Some("certificate"),
-        Some(_) => None,
-        None if path == "/tokeninfo" => Some("tokeninfo"),
-        None if !path.contains("/service-accounts/default/token") => None,
-        None if path.contains("sqlservice.login") => Some("login"),
-        None => Some("admin"),
+/// The number inside `login-0`.
+fn token_number(token: &str) -> Option<usize> {
+    token.strip_prefix("login-")?.parse().ok()
+}
+
+/// The name of the call with this path, and the instance that it is about.
+fn call_of(path: &str) -> Option<(&'static str, &str)> {
+    if let Some(call) = path.strip_prefix("/sql/v1beta4/projects/project/instances/") {
+        let end = call.find(['/', ':'])?;
+        return match call.split_at(end) {
+            (instance, "/connectSettings") => Some(("settings", instance)),
+            (instance, ":generateEphemeralCert") => Some(("certificate", instance)),
+            _ => None,
+        };
     }
+    if let Some(name) = path.strip_prefix("/sql/v1beta4/locations/region/dns/") {
+        let name = name.strip_suffix(".:resolveConnectSettings")?;
+        return (name == DNS_NAME).then_some(("resolve", ""));
+    }
+    if path == "/tokeninfo" {
+        return Some(("tokeninfo", ""));
+    }
+    if !path.contains("/service-accounts/default/token") {
+        return None;
+    }
+    let is_login = path.contains("sqlservice.login");
+    Some((if is_login { "login" } else { "admin" }, ""))
 }

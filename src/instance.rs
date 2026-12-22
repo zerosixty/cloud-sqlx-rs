@@ -8,7 +8,7 @@ use crate::Error;
 ///
 /// The project of an old Google Workspace domain has a colon of its own, as in
 /// `example.com:project:region:instance`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct InstanceName {
     project: String,
     region: String,

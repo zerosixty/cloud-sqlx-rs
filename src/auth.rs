@@ -15,6 +15,7 @@ const LOGIN_SCOPE: &str = "https://www.googleapis.com/auth/sqlservice.login";
 /// Where the tokens come from. Every token gets new credentials. The cache inside the credentials
 /// counts the time with a clock that stops while a laptop sleeps, and it never tries again after a
 /// permanent error.
+#[derive(Clone)]
 pub(crate) struct Tokens {
     pub(crate) http: Client,
     /// The address of tokeninfo, which tells when a token ends. The credentials don't tell it.
@@ -46,7 +47,7 @@ impl Tokens {
         }
     }
 
-    /// The token that goes into the client certificate and logs in to the database.
+    /// The token that logs in to the database, inside the client certificate or as the password.
     pub(crate) async fn login_token(&self) -> Result<String, Error> {
         let credentials: AccessTokenCredentials = match &self.metadata {
             None => Builder::default()

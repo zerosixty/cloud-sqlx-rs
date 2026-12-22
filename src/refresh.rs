@@ -11,7 +11,7 @@ use std::{
 use tokio::{
     runtime::Handle,
     sync::watch,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 
 use crate::{
@@ -43,6 +43,8 @@ pub(crate) type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
 
 /// The source of a refresh.
 pub(crate) struct Source {
+    /// Puts a login token into the certificate. Without it, the database asks for a password.
+    pub(crate) iam: bool,
     pub(crate) tokens: Tokens,
     pub(crate) admin: Admin,
     pub(crate) key: ClientKey,
@@ -83,6 +85,9 @@ struct State {
     /// When the certificate or the token inside it ends.
     end: Option<SystemTime>,
     refresh_at: Option<SystemTime>,
+    /// The last refresh that knows the end of its token, or knows that tokeninfo doesn't tell.
+    #[cfg(test)]
+    settled: u64,
 }
 
 /// What a connection does next.
@@ -206,7 +211,7 @@ impl State {
 }
 
 /// Whether it is less than a pause ago. A time in the future means that the clock was set back.
-fn is_recent(time: Option<SystemTime>, now: SystemTime) -> bool {
+pub(crate) fn is_recent(time: Option<SystemTime>, now: SystemTime) -> bool {
     time.and_then(|time| now.duration_since(time).ok())
         .is_some_and(|passed| passed < PAUSE)
 }
@@ -320,13 +325,24 @@ impl Shared {
 
     async fn refresh(&self, refresh: u64) {
         let Source {
-            tokens, admin, key, ..
+            iam,
+            tokens,
+            admin,
+            key,
+            ..
         } = &self.source;
-        let (headers, login) = match tokio::try_join!(tokens.admin_headers(), tokens.login_token())
-        {
+        let login = async {
+            Ok(if *iam {
+                Some(tokens.login_token().await?)
+            } else {
+                None
+            })
+        };
+        let (headers, login) = match tokio::try_join!(tokens.admin_headers(), login) {
             Ok(both) => both,
             Err(error) => return self.finish(refresh, Some(error)),
         };
+        let login = login.as_deref();
         let now = (self.source.clock)();
         let server = async {
             let server = Arc::new(admin.server(&headers).await?);
@@ -335,11 +351,13 @@ impl Shared {
             Ok(())
         };
         let certificate = async {
-            let made = admin.certificate(&headers, key.public_pem(), &login);
+            let made = admin.certificate(&headers, key.public_pem(), login);
             let certificate = Arc::new(made.await?);
+            // Without a token inside, only the certificate itself has an end.
+            let end = login.is_none().then_some(certificate.not_after);
             self.state.send_modify(|state| {
                 state.certificate = Some((refresh, certificate));
-                state.set_end(refresh, None, now);
+                state.set_end(refresh, end, now);
             });
             Ok(())
         };
@@ -348,9 +366,17 @@ impl Shared {
             let (certificate, server) = tokio::join!(certificate, server);
             self.finish(refresh, certificate.and(server).err());
         };
-        let (end, ()) = tokio::join!(tokens.end_of(&login, now), parts);
-        self.state
-            .send_modify(|state| state.set_end(refresh, end, now));
+        let Some(login) = login else {
+            return parts.await;
+        };
+        let (end, ()) = tokio::join!(tokens.end_of(login, now), parts);
+        self.state.send_modify(|state| {
+            state.set_end(refresh, end, now);
+            #[cfg(test)]
+            {
+                state.settled = refresh;
+            }
+        });
     }
 
     fn finish(&self, refresh: u64, failure: Option<Error>) {
@@ -376,14 +402,13 @@ fn stopped() -> Error {
 }
 
 /// Calls the action now and after every period, until it returns `false`.
-async fn repeat(period: Duration, mut action: impl FnMut() -> bool) {
-    let mut ticks = interval(period);
+pub(crate) async fn repeat(period: Duration, mut action: impl FnMut() -> bool) {
+    // The first tick of a plain interval can come a millisecond late, after a connection has already
+    // done the work.
+    let mut ticks = interval_at(Instant::now() + period, period);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    loop {
+    while action() {
         ticks.tick().await;
-        if !action() {
-            return;
-        }
     }
 }
 
@@ -405,19 +430,17 @@ impl Refresher {
         let _ = state.wait_for(|state| state.finished >= refresh).await;
     }
 
-    /// Waits until this refresh is over and the certificate ends at this time.
+    /// Waits until this refresh knows its end, and checks the end.
     pub(crate) async fn settled(&self, refresh: u64, end: SystemTime) {
         let mut state = self.0.state.subscribe();
-        let _ = state
-            .wait_for(|state| state.finished >= refresh && state.end == Some(end))
-            .await;
+        let is_settled = |state: &State| state.settled >= refresh && !state.is_running();
+        let state = state.wait_for(is_settled).await.unwrap();
+        assert_eq!(state.end, Some(end));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use tokio::time::Instant;
-
     use super::*;
 
     #[tokio::test(start_paused = true)]

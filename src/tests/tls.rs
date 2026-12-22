@@ -44,6 +44,7 @@ async fn needs_the_dns_name_when_instances_share_the_ca() {
     let cloud = Cloud::start().await;
     cloud.settings().instance["serverCaMode"] = json!("GOOGLE_MANAGED_CAS_CA");
     echo(&cloud.dialer()).await.unwrap();
+    assert_eq!(cloud.last_server_name().as_deref(), Some(DNS_NAME));
 
     cloud.settings().server_names = ("project:instance".to_owned(), Vec::new());
     refusal(&cloud).await;

@@ -1,10 +1,10 @@
 # cloud-sqlx
 
-A Cloud SQL connector for Rust. Your application opens an [sqlx] pool to a Cloud SQL for PostgreSQL instance and logs in with IAM. There is no password in the driver and no Cloud SQL Auth Proxy next to the application.
+A Cloud SQL connector for Rust. Your application opens an [sqlx] pool to a Cloud SQL for PostgreSQL instance and logs in with IAM. There is no password in the code or in the URL, and no Cloud SQL Auth Proxy next to the application.
 
 ```toml
 [dependencies]
-cloud-sqlx = "0.1"
+cloud-sqlx = "0.2"
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -28,6 +28,27 @@ A URL without `cloudsql` means the same as in sqlx. So the same code connects to
 
 Call `connect_options` once for each pool. The connector behind it runs until the tokio runtime ends.
 
+## Choose the way to the instance
+
+Start with only `cloudsql` in the URL. Add one of the other parameters when your network needs it.
+
+| Way | Add to the URL | When to use it |
+|---|---|---|
+| Direct | nothing | The usual case, on Cloud Run too. The library takes the public IP address. An instance without it gets the private one, and then Private Service Connect. |
+| Private IP | `cloudsql_private_ip=true` | The instance has both addresses, and the connection must stay in the VPC network. |
+| Private Service Connect | `cloudsql_psc=true` | The network reaches the instance through a Private Service Connect endpoint, and the instance has an IP address too. |
+| Socket of Cloud Run | `cloudsql_socket=true` | The service can't open connections to the port 3307. |
+
+The login by IAM works on every way, and there is nothing to configure. On a direct way the token is inside the client certificate, which Google calls [automatic IAM authentication][iam]. Through the socket of Cloud Run the library gives the database a new token as the password of every connection, because [the socket doesn't support the automatic one][run].
+
+For the socket, add the instance to the service:
+
+```sh
+gcloud run services update SERVICE --add-cloudsql-instances=my-project:europe-west1:my-instance
+```
+
+The library never changes to another way by itself. If the chosen way doesn't work, you get an error.
+
 ## Set up Google Cloud
 
 1. Turn on the [Cloud SQL Admin API] in the project.
@@ -42,28 +63,46 @@ The library finds the account with [Application Default Credentials]: the servic
 | Part | Value |
 |---|---|
 | user | The IAM user in lower case, with `%40` for `@`. A person is the full email: `me%40example.com`. A service account is its email without `.gserviceaccount.com`: `my-app%40my-project.iam`. |
-| password | A URL with `cloudsql` and a password is an error. |
-| host, port, `sslmode` | sqlx needs a host in the URL, so write `localhost`. The library doesn't use these values, because the Admin API gives the address of the instance and the connection always has TLS 1.3. |
-| `cloudsql` | The connection name of the instance: `project:region:instance`. |
-| `cloudsql_ip` | `public` or `private`. Without it, the library takes the public address, or the private one when the instance has no public one. |
+| password | None for the login by IAM. With a password, the database checks it as usual. The library doesn't read `PGPASSWORD` and `.pgpass`. |
+| host, port, `sslmode` | sqlx needs a host in the URL, so write `localhost`. The library doesn't use these values. A direct connection always has TLS 1.3. |
+| `cloudsql` | The instance: its connection name `project:region:instance`, or [its DNS name](#dns-names). |
+| `cloudsql_private_ip`, `cloudsql_psc`, `cloudsql_socket` | `true` or `false`. At most one of them is `true`. |
 
 Every other parameter goes to sqlx.
 
+## DNS names
+
+`cloudsql` takes a DNS name instead of the connection name, except with `cloudsql_socket`:
+
+- **A name that Cloud SQL made for the instance.** It looks like `….europe-west1.sql.goog`, and it needs no feature.
+- **Any other name**, for example a [write endpoint] or a name in your own domain. Turn on the feature `dns`. The name needs a TXT record with the connection name, or a CNAME record that leads to a name with one or to a name from Cloud SQL.
+
+When a name of the second kind points to another instance, the library closes the old connections. The pool then opens new ones to the new instance. The library looks the name up every 30 seconds and after a failed connection. An error of DNS closes nothing.
+
+The certificate of the instance must have the DNS name. Add your own name to the custom subject alternative names of the instance. Only an instance with the old CA mode, `GOOGLE_MANAGED_INTERNAL_CA`, works without it.
+
+## Features
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `postgres` | on | `connect_options` for sqlx |
+| `dns` | off | DNS names that Cloud SQL didn't make |
+
 ## Other drivers
 
-`Dialer` returns a TLS stream for any driver that takes one. The driver sends its own startup message over the stream, without a password and without TLS of its own.
+`Dialer` returns a TLS stream for any driver that takes one. `Dialer::builder` takes the same names as `cloudsql`, and it has the methods `private_ip` and `psc`. The driver sends its own startup message over the stream, without a password and without TLS of its own.
 
 ```rust,no_run
 # async fn example() -> Result<(), cloud_sqlx::Error> {
 let dialer = cloud_sqlx::Dialer::builder("my-project:europe-west1:my-instance").build()?;
-let stream = dialer.dial().await?;
+let connection = dialer.dial().await?;
 # Ok(())
 # }
 ```
 
 ## How the login stays fresh
 
-The library asks the Admin API for a client certificate with an IAM token inside. The certificate lives for up to an hour, and an open connection stays open after that.
+On a direct way, the library asks the Admin API for a client certificate with an IAM token inside. The certificate lives for up to an hour, and an open connection stays open after that.
 
 - A timer renews the certificate in the background, 4 minutes before its end.
 - A new connection waits for a new certificate only when the old one has less than 30 seconds left. This happens after a pause without CPU, for example on Cloud Run between requests.
@@ -71,13 +110,25 @@ The library asks the Admin API for a client certificate with an IAM token inside
 
 The text of an error from Google Cloud reaches your code in `sqlx::Error`.
 
+## What is tested
+
+Every way runs in the tests against a fake Google Cloud, with IAM and with a password. On a real instance, these were tested: the public IP address with the login by IAM, and the refusal of a wrong password. The private IP address, Private Service Connect, the socket of Cloud Run and DNS names were not tested on a real instance yet.
+
+## Upgrade from 0.1
+
+A URL with only `cloudsql` works as before. These parts changed:
+
+- `cloudsql_ip=private` is now `cloudsql_private_ip=true`. Remove `cloudsql_ip=public`.
+- `DialerBuilder::ip_type(IpType::Private)` is now `DialerBuilder::private_ip()`. `IpType` is gone.
+- `Dialer::dial` returns `Connection`, which implements `AsyncRead` and `AsyncWrite`.
+
 ## Requirements
 
 - Rust 1.94 and tokio.
 - A C compiler for the build. The cryptography is [aws-lc-rs], the default of rustls.
 - `connect_options` needs Unix and a directory for temporary files where the process can write (`TMPDIR`, or `/tmp`). sqlx connects to the library through a socket there, and only the user of the process can open it.
 - The CA certificates of the system, for the HTTPS to Google Cloud.
-- A network path to the port 3307 of the instance, and HTTPS to `sqladmin.googleapis.com` and `oauth2.googleapis.com`.
+- On a direct way, a network path to the port 3307 of the instance, and HTTPS to `sqladmin.googleapis.com` and `oauth2.googleapis.com`.
 
 ## License
 
@@ -88,4 +139,7 @@ MIT
 [Cloud SQL Admin API]: https://console.cloud.google.com/apis/library/sqladmin.googleapis.com
 [flag]: https://docs.cloud.google.com/sql/docs/postgres/create-edit-iam-instances
 [users]: https://docs.cloud.google.com/sql/docs/postgres/add-manage-iam-users
+[iam]: https://docs.cloud.google.com/sql/docs/postgres/iam-authentication
+[run]: https://docs.cloud.google.com/sql/docs/postgres/connect-run
+[write endpoint]: https://docs.cloud.google.com/sql/docs/postgres/connect-to-instance-using-write-endpoint
 [Application Default Credentials]: https://docs.cloud.google.com/docs/authentication/application-default-credentials
